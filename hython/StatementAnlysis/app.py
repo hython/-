@@ -18,6 +18,7 @@ from pptx import Presentation
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
+from hython.StatementAnlysis.core import CompanyInput, parse_company_input, parse_extra_axes, score_axis
 
 
 USER_AGENT = "Mozilla/5.0 (compatible; StatementAnlysis/2.0)"
@@ -49,13 +50,6 @@ DEFAULT_AXES = {
 
 
 @dataclass
-class CompanyInput:
-    name: str
-    code: str = ""
-    ir_url: str = ""
-
-
-@dataclass
 class CompanyAnalysis:
     name: str
     code: str
@@ -66,44 +60,13 @@ class CompanyAnalysis:
     tactics: List[str]
 
 
-def parse_company_input(text: str) -> List[CompanyInput]:
-    companies: List[CompanyInput] = []
-    for raw in [line.strip() for line in text.splitlines() if line.strip()]:
-        cols = [c.strip() for c in raw.split(",")]
-        if len(cols) == 1:
-            companies.append(CompanyInput(name=cols[0]))
-        elif len(cols) == 2:
-            companies.append(CompanyInput(name=cols[0], code=cols[1]))
-        else:
-            companies.append(CompanyInput(name=cols[0], code=cols[1], ir_url=cols[2]))
-    return companies
-
-
-def parse_extra_axes(text: str) -> Dict[str, List[str]]:
-    """入力形式:
-    - 軸名
-    - 軸名:キーワード1|キーワード2|キーワード3
-    """
-    extra: Dict[str, List[str]] = {}
-    for row in [x.strip() for x in text.splitlines() if x.strip()]:
-        if ":" in row:
-            axis, kw_str = row.split(":", 1)
-            keywords = [k.strip() for k in kw_str.split("|") if k.strip()]
-            if keywords:
-                extra[axis.strip()] = keywords
-            else:
-                extra[axis.strip()] = [axis.strip(), "戦略", "投資", "計画"]
-        else:
-            extra[row] = [row, "戦略", "投資", "計画", "推進"]
-    return extra
-
-
-def discover_ir_url(company: CompanyInput) -> str:
-    if company.ir_url:
-        return company.ir_url
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
+def discover_ir_url(company_name: str, preset_ir_url: str) -> str:
+    if preset_ir_url:
+        return preset_ir_url
 
     # DuckDuckGo HTML版でIRページ候補を探索
-    query = f"{company.name} IR 決算説明資料"
+    query = f"{company_name} IR 決算説明資料"
     url = "https://duckduckgo.com/html/"
     resp = requests.get(url, params={"q": query}, headers=REQUEST_HEADERS, timeout=20)
     resp.raise_for_status()
@@ -119,6 +82,7 @@ def discover_ir_url(company: CompanyInput) -> str:
     return first.get("href", "") if first else ""
 
 
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
 def find_pdf_links(ir_url: str, max_links: int = 5) -> List[str]:
     if not ir_url:
         return []
@@ -157,6 +121,7 @@ def find_pdf_links(ir_url: str, max_links: int = 5) -> List[str]:
     return uniq[:max_links]
 
 
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 12)
 def extract_pdf_text(url: str, max_pages: int = 30) -> str:
     res = requests.get(url, headers=REQUEST_HEADERS, timeout=40)
     res.raise_for_status()
@@ -165,21 +130,6 @@ def extract_pdf_text(url: str, max_pages: int = 30) -> str:
         for p in pdf.pages[:max_pages]:
             txt.append(p.extract_text() or "")
     return "\n".join(txt)
-
-
-def score_axis(text: str, keywords: List[str]) -> int:
-    text_len = max(1, len(text))
-    hit = sum(text.count(k) for k in keywords)
-    density = hit / text_len * 10000  # 文字1万あたりヒット
-    if density < 1:
-        return 1
-    if density < 3:
-        return 2
-    if density < 6:
-        return 3
-    if density < 10:
-        return 4
-    return 5
 
 
 def analyze_text(text: str, axes: Dict[str, List[str]]) -> Dict[str, int]:
@@ -286,16 +236,28 @@ def run_analysis(companies: List[CompanyInput], axes: Dict[str, List[str]], max_
     logs: List[str] = []
     analyses: List[CompanyAnalysis] = []
 
-    base_scores = {k: 3 for k in axes.keys()}  # ベーススコア（将来は実資料分析へ拡張可）
+    base_scores = {k: 3 for k in axes.keys()}
+    base_company = next((c for c in companies if c.code == "4481" or "ベース" in c.name), None)
+    if base_company:
+        try:
+            base_ir = discover_ir_url(base_company.name, base_company.ir_url)
+            base_pdfs = base_company.manual_pdf_urls or find_pdf_links(base_ir, max_links=max_pdfs)
+            base_texts = [extract_pdf_text(pdf) for pdf in base_pdfs]
+            base_merged = "\n".join(base_texts).strip()
+            if base_merged:
+                base_scores = analyze_text(base_merged, axes)
+                logs.append(f"基準企業スコアを実データで計算: {base_company.name} ({len(base_pdfs)}件)")
+        except Exception as e:
+            logs.append(f"基準企業の実データ計算に失敗したため中央値基準を使用: {e}")
 
     for cp in companies:
         try:
-            ir_url = discover_ir_url(cp)
+            ir_url = discover_ir_url(cp.name, cp.ir_url)
             if not ir_url:
                 logs.append(f"{cp.name}: IRページが見つかりません")
                 continue
 
-            pdfs = find_pdf_links(ir_url, max_links=max_pdfs)
+            pdfs = cp.manual_pdf_urls or find_pdf_links(ir_url, max_links=max_pdfs)
             if not pdfs:
                 logs.append(f"{cp.name}: PDFリンク未検出 ({ir_url})")
                 continue
@@ -341,7 +303,7 @@ def main() -> None:
     with st.container():
         st.subheader("1. 企業入力")
         companies_text = st.text_area(
-            "1行1社: 会社名,証券コード(任意),IRページURL(任意)",
+            "1行1社: 会社名,証券コード(任意),IRページURL(任意),PDFURL1|PDFURL2(任意)",
             value=(
                 "ベース株式会社,4481,https://www.base.co.jp/ir/library/\n"
                 "富士通,6702,https://global.fujitsu/ja-jp/ir/library/results\n"

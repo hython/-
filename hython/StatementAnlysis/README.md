@@ -30,6 +30,7 @@ streamlit run app.py
 会社名
 会社名,証券コード
 会社名,証券コード,IRページURL
+会社名,証券コード,IRページURL,PDF_URL1|PDF_URL2
 ```
 
 例:
@@ -38,6 +39,7 @@ streamlit run app.py
 ベース株式会社,4481,https://www.base.co.jp/ir/library/
 富士通,6702
 TIS,3626,https://www.tis.co.jp/ir/library/
+NEC,6701,https://jpn.nec.com/ir/library/,https://example.com/1.pdf|https://example.com/2.pdf
 ```
 
 ## 注意事項
